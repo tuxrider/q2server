@@ -1,0 +1,387 @@
+#!/usr/bin/env -S bash -Eeuo pipefail
+#
+# update-libs.sh — обновление игровых библиотек OpenTDM + q2admin на этом сервере.
+#
+#   <gamedir>/gamex86_64-opentdm.so   <- https://github.com/packetflinger/opentdm.git
+#   <gamedir>/gamex86_64.so           <- https://github.com/packetflinger/q2admin.git
+#
+# OpenTDM  — по умолчанию берётся готовый linux-x86_64 билд из GitHub Releases
+#            (--build-opentdm заставляет собирать из git).
+# q2admin  — собирается из git: свежих linux-артефактов в releases нет
+#            (последний linux64 zip — r184, 2019 год).
+#
+# Заменяемые файлы копируются в ./backups/<timestamp>/ вместе с manifest.txt.
+#
+cd "$(dirname -- "$(readlink -f -- "$0")")"
+REPO="$PWD"
+
+# ------------- настройки -------------
+OPENTDM_REPO="https://github.com/packetflinger/opentdm.git"
+OPENTDM_REF="master"
+Q2ADMIN_REPO="https://github.com/packetflinger/q2admin.git"
+Q2ADMIN_REF="main"
+LIB_OPENTDM="gamex86_64-opentdm.so"
+LIB_Q2ADMIN="gamex86_64.so"
+SERVICE="${OPENTDM_SERVICE:-opentdm.service}"
+MIN_SIZE=$((1024 * 1024))
+
+GAME_DIR=""                                  # пусто => авто (opentdm/, затем baseq2/)
+TARGETS="all"
+MODE_OPENTDM="release"                       # release | build | file
+MODE_Q2ADMIN="build"                         # build | file
+BACKUP_ROOT="$REPO/backups"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
+CHECK_ONLY=0; DO_COMMIT=0; DO_RESTART=0; DO_STRIP=0; ASSUME_YES=0; KEEP_TMP=0
+RESTORE=(); OPENTDM_FILE=""; Q2ADMIN_FILE=""
+
+# GCC >= 14 считает старые constructs q2admin ошибкой компиляции — понижаем в warning.
+GCC_RELAX="-Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
+
+# ------------- вывод -------------
+c_ok=$'\e[32m'; c_warn=$'\e[33m'; c_err=$'\e[31m'; c_off=$'\e[0m'
+# весь лог — в stderr, чтобы stdout оставался чистым для возврата путей из функций
+info() { printf '%s\n' "[$(date +%H:%M:%S)] $*" >&2; }
+ok()   { printf '%s\n' "${c_ok}[$(date +%H:%M:%S)] $*${c_off}" >&2; }
+warn() { printf '%s\n' "${c_warn}[$(date +%H:%M:%S)] $*${c_off}" >&2; }
+die()  { printf '%s\n' "${c_err}[$(date +%H:%M:%S)] ошибка: $*${c_off}" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Использование: ./update-libs.sh [опции]
+
+  -t, --targets LIST      opentdm, q2admin, all          (по умолчанию all)
+  -d, --dir DIR           игровая папка (по умолчанию авто: opentdm/, baseq2/)
+      --check             только показать план, ничего не менять
+      --build-opentdm     собирать OpenTDM из git, а не брать из Releases
+      --opentdm-ref REF   ветка/тег OpenTDM (сборка) или тег релиза
+      --q2admin-ref REF   ветка/тег q2admin (по умолчанию main)
+      --opentdm-file F    взять gamex86_64-opentdm.so из локального файла
+      --q2admin-file F    взять gamex86_64.so из локального файла
+      --strip             вырезать debug-информацию из собранных библиотек
+                          (по умолчанию нет: релизные артефакты тоже с debug_info,
+                           и версия в .so тогда остаётся читаемой)
+      --jobs N            параллельность сборки
+      --commit            закоммитить результат в git-репозиторий сервера
+      --restart           systemctl restart opentdm.service (через sudo -n)
+      --backup-dir DIR    папка бэкапов (по умолчанию ./backups)
+      --restore FILE      установить библиотеку из бэкапа (флаг повторяемый)
+  -y, --yes               без подтверждения
+      --keep-tmp          не удалять временную папку сборки
+  -h, --help              эта справка
+
+Примеры:
+  ./update-libs.sh --check
+  ./update-libs.sh --commit --restart
+  ./update-libs.sh -t q2admin --q2admin-ref r1063
+  ./update-libs.sh --restore backups/20251208-213000/gamex86_64.so.r987~a24e67b
+EOF
+}
+
+while (($#)); do
+    case "$1" in
+        -t|--targets)    TARGETS="${2:?}"; shift 2 ;;
+        -d|--dir)        GAME_DIR="${2:?}"; shift 2 ;;
+        --check)         CHECK_ONLY=1; shift ;;
+        --build-opentdm) MODE_OPENTDM="build"; shift ;;
+        --opentdm-ref)   OPENTDM_REF="${2:?}"; shift 2 ;;
+        --q2admin-ref)   Q2ADMIN_REF="${2:?}"; shift 2 ;;
+        --opentdm-file)  MODE_OPENTDM="file"; OPENTDM_FILE="${2:?}"; shift 2 ;;
+        --q2admin-file)  MODE_Q2ADMIN="file"; Q2ADMIN_FILE="${2:?}"; shift 2 ;;
+        --strip)         DO_STRIP=1; shift ;;
+        --no-strip)      DO_STRIP=0; shift ;;
+        --jobs)          JOBS="${2:?}"; shift 2 ;;
+        --commit)        DO_COMMIT=1; shift ;;
+        --restart)       DO_RESTART=1; shift ;;
+        --backup-dir)    BACKUP_ROOT="${2:?}"; shift 2 ;;
+        --restore)       RESTORE+=("${2:?}"); shift 2 ;;
+        -y|--yes)        ASSUME_YES=1; shift ;;
+        --keep-tmp)      KEEP_TMP=1; shift ;;
+        -h|--help)       usage; exit 0 ;;
+        *)               die "неизвестный аргумент: $1 (--help)" ;;
+    esac
+done
+
+for t in git curl tar file strings; do
+    command -v "$t" >/dev/null || die "не найдена утилита: $t"
+done
+command -v nm >/dev/null || warn "nm нет — проверка экспорта GetGameAPI будет пропущена"
+
+# ------------- утилиты -------------
+first() { sed -n '1p'; }          # вместо head: не создаёт SIGPIPE в пайплайне
+
+lib_version() {                    # версия артефакта: сначала из имени файла, потом из .so
+    local v=""
+    if [[ ! -f "$1" ]]; then printf '-'; return 0; fi
+    v="$(basename -- "$1" | grep -oE 'r?[0-9]{2,4}~[0-9a-f]{7}' | first || true)"
+    if [[ -z "$v" ]]; then
+        v="$(strings -n 4 "$1" 2>/dev/null | grep -oE 'r?[0-9]{2,4}~[0-9a-f]{7}' | first || true)"
+    fi
+    printf '%s' "${v:-unknown}"
+}
+
+remote_head() {                    # короткий hash HEAD ветки/тега
+    git ls-remote "$1" "$2" 2>/dev/null | awk 'NR==1 {print substr($1,1,7)}'
+}
+
+verify_lib() {                     # это действительно игровой модуль x86-64?
+    local f="$1" ft sz
+    [[ -f "$f" ]] || die "нет файла: $f"
+    sz=$(( $(stat -c%s "$f") ))
+    (( sz >= MIN_SIZE )) || die "подозрительно маленький файл ($sz байт): $f"
+    ft="$(file -b "$f")"
+    grep -q 'ELF 64-bit' <<<"$ft" || die "не ELF 64-bit: $f — $ft"
+    grep -q 'x86-64' <<<"$ft"     || die "не x86-64: $f — $ft"
+    grep -qE 'shared object|pie executable' <<<"$ft" || die "не shared object: $f — $ft"
+    if command -v nm >/dev/null; then
+        # ВАЖНО: не использовать grep -q — ранний выход убивает nm через SIGPIPE,
+        # а при pipefail статус конвейера станет 141 и ! инвертирует успех в провал.
+        if ! nm -D --defined-only "$f" 2>/dev/null | grep -E '\bGetGameAPI\b' >/dev/null; then
+            die "нет экспорта GetGameAPI — $f не похож на игровую библиотеку"
+        fi
+    fi
+}
+
+detect_game_dir() {
+    local d
+    if [[ -n "$GAME_DIR" ]]; then
+        [[ -d "$GAME_DIR" ]] || GAME_DIR="$REPO/$GAME_DIR"
+        [[ -d "$GAME_DIR" ]] || die "нет игровой папки: $GAME_DIR"
+    else
+        for d in opentdm baseq2; do
+            if [[ -f "$REPO/$d/$LIB_Q2ADMIN" || -f "$REPO/$d/$LIB_OPENTDM" ]]; then GAME_DIR="$REPO/$d"; break; fi
+        done
+        [[ -n "$GAME_DIR" ]] || die "не нашёл $LIB_Q2ADMIN / $LIB_OPENTDM — укажите --dir"
+    fi
+    GAME_DIR="$(cd "$GAME_DIR" && pwd)"
+}
+
+# полная история обязательна: номер rNNN = число коммитов в ветке
+clone_repo() {
+    local url="$1" ref="$2" dst="$3"
+    info "клонирование $(basename "$url" .git) ($ref)…"
+    git clone --quiet --filter=blob:none --branch "$ref" "$url" "$dst" 2>/dev/null \
+        || git clone --quiet --branch "$ref" "$url" "$dst" 2>/dev/null \
+        || git clone --quiet "$url" "$dst" \
+        || die "git clone не удался: $url"
+    git -C "$dst" rev-parse --verify -q "$ref^{commit}" >/dev/null \
+        || ( cd "$dst" && git checkout --quiet "$ref" ) \
+        || die "ref не найден: $ref"
+}
+
+build_lib() {     # $1 = каталог исходников; печатает путь к собранному .so
+    local src="$1" out
+    info "сборка (-j$JOBS) — это занимает ~1 мин…"
+    ( cd "$src" && make -j"$JOBS" CC="cc $GCC_RELAX" all ) >"$src/build.log" 2>&1 \
+        || { tail -n 25 "$src/build.log"; die "сборка завершилась ошибкой, лог: $src/build.log"; }
+    out="$(find "$src" -maxdepth 1 -name '*.so' | sort | tail -1)"
+    [[ -n "$out" ]] || die "сборка прошла, но .so не найден (лог: $src/build.log)"
+    if (( DO_STRIP )); then strip --strip-debug "$out" 2>/dev/null || warn "strip не применим к $out"; fi
+    printf '%s\n' "$out"
+}
+
+newest_release_tag() {   # численно самый свежий тег rNNN
+    git ls-remote --tags --refs "$1" 2>/dev/null | awk '{print $2}' | sed 's|refs/tags/||' \
+        | grep -E '^r[0-9]+$' | sort -V | tail -1
+}
+
+fetch_opentdm_release() {   # $1 = тег; печатает путь к .so из релизного архива
+    local tag="$1" tmp url so
+    tmp="$WORK/opentdm-release"; mkdir -p "$tmp"
+    local -a urls=()
+    [[ -n "$tag" ]] && urls+=("https://github.com/packetflinger/opentdm/releases/download/$tag/opentdm-$tag-linux-x86_64.tar.gz")
+    local api_url
+    api_url="$(curl -fsSL --connect-timeout 15 \
+        "https://api.github.com/repos/packetflinger/opentdm/releases?per_page=10" 2>/dev/null \
+        | grep -oE 'https://github.com/[^"]*linux-x86_64\.tar\.gz' | first || true)"
+    [[ -n "$api_url" ]] && urls+=("$api_url")
+    for url in "${urls[@]}"; do
+        info "скачивание OpenTDM: $url"
+        if curl -fsL --retry 3 --connect-timeout 15 -o "$tmp/opentdm.tar.gz" "$url"; then
+            tar xzf "$tmp/opentdm.tar.gz" -C "$tmp" 2>/dev/null || { warn "битый архив: $url"; continue; }
+            so="$(find "$tmp" -name 'gamex86_64-opentdm*.so' | sort | tail -1)"
+            if [[ -n "$so" ]]; then printf '%s\n' "$so"; return 0; fi
+            warn "в архиве нет gamex86_64-opentdm*.so: $url"
+        else
+            warn "архив недоступен: $url"
+        fi
+    done
+    return 1
+}
+
+install_lib() {   # $1 = новый .so, $2 = имя цели; возвращает 1, если файл не изменился
+    local src="$1" name="$2" new old="" dst="$GAME_DIR/$2"
+    verify_lib "$src"
+    new="$(lib_version "$src")"
+    if [[ -f "$dst" ]]; then
+        old="$(lib_version "$dst")"
+        if [[ "$(md5sum <"$src")" == "$(md5sum <"$dst")" ]]; then
+            # даже когда файл тот же — проверяю exec-бит: без него q2pro не грузит dll
+            if [[ ! -x "$dst" ]]; then chmod 0755 "$dst"; ok "$name: режим поправлен на 0755"; fi
+            ok "$name: без изменений ($new)"; return 1
+        fi
+    else
+        warn "$name ещё не установлена в $GAME_DIR"
+    fi
+    info "$name: $old -> $new"
+    mkdir -p "$BACKUP_ROOT/$STAMP"
+    printf '*\n' >"$BACKUP_ROOT/.gitignore"      # бэкапы не должны попадать в git
+    if [[ -f "$dst" ]]; then cp -a "$dst" "$BACKUP_ROOT/$STAMP/$name.$old"; fi
+    # ВАЖНО: именно 0755. q2pro грузит dll через dlopen и при отсутствии
+    # execute-бита выдаёт "Can't access ...: Permission denied" (проверено на r388/r1063).
+    install -m 0755 "$src" "$dst"
+    [[ "$(md5sum <"$dst")" == "$(md5sum <"$src")" ]] || die "не удалось записать: $dst"
+    printf '%s\t%s -> %s\t%s\t%s\n' "$name" "${old:-none}" "$new" "$(date -Is)" "$(basename "$src")" \
+        >>"$BACKUP_ROOT/$STAMP/manifest.txt"
+    ok "установлено: $dst"
+    CHANGED+=("$name ${old:-none}->$new")
+}
+
+do_restore() {
+    local f name
+    (( ${#RESTORE[@]} )) || die "--restore требует путь к файлу"
+    for f in "${RESTORE[@]}"; do
+        [[ -f "$f" ]] || die "нет файла бэкапа: $f"
+        case "$(basename -- "$f")" in
+            *opentdm*) name="$LIB_OPENTDM" ;;
+            *q2admin*|gamex86_64*|gamex86*) name="$LIB_Q2ADMIN" ;;
+            *) die "не понял назначение файла: $f (нужно 'opentdm' или 'q2admin' в имени)" ;;
+        esac
+        info "откат $name <- $f ($(lib_version "$f"))"
+        install_lib "$f" "$name" || true
+    done
+}
+
+do_commit() {
+    git -C "$REPO" add -f -- "$GAME_DIR/$LIB_OPENTDM" "$GAME_DIR/$LIB_Q2ADMIN"
+    if git -C "$REPO" diff --cached --quiet; then info "в git нечего коммитить"; return; fi
+    if git -C "$REPO" commit -q -m "libs: ${CHANGED[*]} ($(date -u +%FT%TZ))"; then
+        ok "коммит: $(git -C "$REPO" rev-parse --short HEAD)"
+    else
+        warn "коммит не создан — настрой identity: git config user.name \"...\" && git config user.email \"...\""
+        warn "файлы обновлены и лежат в $GAME_DIR, коммит можно сделать позже: git commit -am \"libs\""
+    fi
+}
+
+do_restart() {
+    if command -v systemctl >/dev/null && systemctl list-unit-files --no-legend "$SERVICE" 2>/dev/null | grep "$SERVICE" >/dev/null; then
+        if sudo -n systemctl restart "$SERVICE" 2>/dev/null; then ok "сервис $SERVICE перезапущен"
+        else warn "недостаточно прав (sudo -n): выполните sudo systemctl restart $SERVICE"; fi
+    else
+        warn "юнит $SERVICE не виден в systemd — перезапустите сервер вручную"
+    fi
+}
+
+# ------------- main -------------
+declare -a CHANGED=()
+STAMP="$(date +%Y%m%d-%H%M%S)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/update-libs.XXXXXX")"
+trap 'if (( KEEP_TMP )); then info "временная папка: $WORK"; else rm -rf "$WORK"; fi' EXIT
+trap 'echo; die "прервано"' INT
+
+detect_game_dir
+
+# Свежий клон git отдаёт .so как 0644 (в индексе mode 100644), а q2pro такие
+# библиотеки грузить отказывается. Восстанавливаю exec-бит независимо от того,
+# будет ли обновление.
+for lib in "$GAME_DIR/$LIB_OPENTDM" "$GAME_DIR/$LIB_Q2ADMIN"; do
+    if [[ -f "$lib" && ! -x "$lib" ]]; then
+        chmod 0755 "$lib"; ok "exec-бит восстановлен (0755): ${lib##*/}"
+    fi
+done
+info "репозиторий сервера: $REPO"
+info "игровая папка:       $GAME_DIR"
+
+if (( ${#RESTORE[@]} )); then do_restore; exit 0; fi
+
+WANT_OPENTDM=0; WANT_Q2ADMIN=0
+case ",$TARGETS," in
+    *,all,*)       WANT_OPENTDM=1; WANT_Q2ADMIN=1 ;;
+    *",opentdm,"*) WANT_OPENTDM=1 ;;&
+    *",q2admin,"*) WANT_Q2ADMIN=1 ;;
+esac
+(( WANT_OPENTDM || WANT_Q2ADMIN )) || die "--targets принимает: opentdm, q2admin, all"
+
+# --- 1. что предлагаем ---
+OPENTDM_NEW=""
+if (( WANT_OPENTDM )); then
+    case "$MODE_OPENTDM" in
+        file)
+            [[ -f "$OPENTDM_FILE" ]] || die "нет файла: $OPENTDM_FILE"
+            OPENTDM_NEW="$OPENTDM_FILE"
+            ;;
+        build)
+            clone_repo "$OPENTDM_REPO" "$OPENTDM_REF" "$WORK/opentdm-src"
+            OPENTDM_NEW="$(build_lib "$WORK/opentdm-src")"
+            ;;
+        release)
+            tag="$OPENTDM_REF"
+            [[ "$tag" == master || "$tag" == main ]] && tag="$(newest_release_tag "$OPENTDM_REPO")"
+            if ! OPENTDM_NEW="$(fetch_opentdm_release "$tag")"; then
+                warn "релиз недоступен — собираю OpenTDM из git"
+                clone_repo "$OPENTDM_REPO" "$OPENTDM_REF" "$WORK/opentdm-src"
+                OPENTDM_NEW="$(build_lib "$WORK/opentdm-src")"
+            fi
+            ;;
+    esac
+fi
+
+Q2ADMIN_NEW=""
+if (( WANT_Q2ADMIN )); then
+    case "$MODE_Q2ADMIN" in
+        file)
+            [[ -f "$Q2ADMIN_FILE" ]] || die "нет файла: $Q2ADMIN_FILE"
+            Q2ADMIN_NEW="$Q2ADMIN_FILE"
+            ;;
+        build)
+            Q2ADMIN_HEAD="$(remote_head "$Q2ADMIN_REPO" "$Q2ADMIN_REF")"
+            [[ -n "${Q2ADMIN_HEAD:-}" ]] || die "ref не найден: $Q2ADMIN_REPO $Q2ADMIN_REF"
+            ;;
+    esac
+fi
+
+# --- 2. план ---
+printf '\n%s\n' "план:" >&2
+if (( WANT_OPENTDM )); then
+    printf '  %-26s %s -> %s  [%s]\n' "$LIB_OPENTDM" \
+        "$(lib_version "$GAME_DIR/$LIB_OPENTDM")" "$(lib_version "$OPENTDM_NEW")" "$MODE_OPENTDM"
+fi
+if (( WANT_Q2ADMIN )); then
+    cur="$(lib_version "$GAME_DIR/$LIB_Q2ADMIN")"
+    if [[ "$MODE_Q2ADMIN" == file ]]; then
+        printf '  %-26s %s -> %s  [файл]\n' "$LIB_Q2ADMIN" "$cur" "$(lib_version "$Q2ADMIN_FILE")"
+    elif [[ "$cur" == *"~$Q2ADMIN_HEAD"* ]]; then
+        printf '  %-26s %s -> уже актуальна\n' "$LIB_Q2ADMIN" "$cur"
+    else
+        printf '  %-26s %s -> сборка %s @ %s\n' "$LIB_Q2ADMIN" "$cur" "$Q2ADMIN_REF" "$Q2ADMIN_HEAD"
+    fi
+fi
+echo
+
+if (( CHECK_ONLY )); then info "режим --check: ничего не менялось"; exit 0; fi
+
+if (( ! ASSUME_YES )) && [[ -t 0 ]]; then
+    read -r -p "Применить? [y/N] " ans </dev/tty || ans=""
+    [[ "$ans" =~ ^[Yy] ]] || die "отменено"
+fi
+
+# --- 3. применить ---
+if (( WANT_OPENTDM )); then install_lib "$OPENTDM_NEW" "$LIB_OPENTDM" || true; fi
+
+if (( WANT_Q2ADMIN )); then
+    if [[ "$MODE_Q2ADMIN" == file ]]; then
+        install_lib "$Q2ADMIN_FILE" "$LIB_Q2ADMIN" || true
+    elif [[ "$cur" == *"~$Q2ADMIN_HEAD"* ]]; then
+        ok "$LIB_Q2ADMIN: уже $cur, пересборка не нужна"
+    else
+        clone_repo "$Q2ADMIN_REPO" "$Q2ADMIN_REF" "$WORK/q2admin-src"
+        install_lib "$(build_lib "$WORK/q2admin-src")" "$LIB_Q2ADMIN" || true
+    fi
+fi
+
+echo
+if (( ${#CHANGED[@]} == 0 )); then ok "обновлять нечего — библиотеки уже актуальны"; exit 0; fi
+if (( DO_COMMIT )); then do_commit; fi
+if (( DO_RESTART )); then do_restart
+else warn "сервер не перезапущен — новые .so загрузятся после: sudo systemctl restart $SERVICE"; fi
+ok "готово: ${CHANGED[*]}"
+ok "бэкапы и откат: $BACKUP_ROOT/$STAMP"
