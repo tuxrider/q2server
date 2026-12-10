@@ -3,4 +3,14 @@ backups/
 opentdm/logs/
 *.log
 .syshistory
+
+# живой конфиг с реальными паролями (в git лежит server.cfg.example)
 opentdm/server.cfg
+
+# рантайм-состояние и секреты q2admin
+#   q2a_ban.cfg    — q2admin дописывает баны сам (fopen "at")
+#   q2a_login.cfg  — пароли админов   -> шаблон q2a_login.cfg.example
+#   q2a_bypass.cfg — токены обхода    -> шаблон q2a_bypass.cfg.example
+opentdm/q2a_ban.cfg
+opentdm/q2a_login.cfg
+opentdm/q2a_bypass.cfg
