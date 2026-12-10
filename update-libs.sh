@@ -31,7 +31,7 @@ MODE_OPENTDM="release"                       # release | build | file
 MODE_Q2ADMIN="build"                         # build | file
 BACKUP_ROOT="$REPO/backups"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
-CHECK_ONLY=0; DO_COMMIT=0; DO_RESTART=0; DO_STRIP=0; ASSUME_YES=0; KEEP_TMP=0
+CHECK_ONLY=0; DO_COMMIT=0; DO_RESTART=0; DO_STRIP=0; ASSUME_YES=0; KEEP_TMP=0; DO_PUSH=0
 RESTORE=(); OPENTDM_FILE=""; Q2ADMIN_FILE=""
 
 # GCC >= 14 считает старые constructs q2admin ошибкой компиляции — понижаем в warning.
@@ -62,6 +62,7 @@ usage() {
                            и версия в .so тогда остаётся читаемой)
       --jobs N            параллельность сборки
       --commit            закоммитить результат в git-репозиторий сервера
+      --push              git push после коммита (нужен credential helper: gh auth setup-git)
       --restart           systemctl restart opentdm.service (через sudo -n)
       --backup-dir DIR    папка бэкапов (по умолчанию ./backups)
       --restore FILE      установить библиотеку из бэкапа (флаг повторяемый)
@@ -91,6 +92,7 @@ while (($#)); do
         --no-strip)      DO_STRIP=0; shift ;;
         --jobs)          JOBS="${2:?}"; shift 2 ;;
         --commit)        DO_COMMIT=1; shift ;;
+        --push)          DO_PUSH=1; shift ;;
         --restart)       DO_RESTART=1; shift ;;
         --backup-dir)    BACKUP_ROOT="${2:?}"; shift 2 ;;
         --restore)       RESTORE+=("${2:?}"); shift 2 ;;
@@ -262,6 +264,17 @@ do_commit() {
     fi
 }
 
+do_push() {
+    if ! git -C "$REPO" remote get-url origin >/dev/null 2>&1; then warn "нет remote origin — push пропущен"; return; fi
+    local br err; br="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"; err="$(mktemp)"
+    if git -C "$REPO" push -q origin "$br" 2>"$err"; then
+        ok "push в origin/$br: $(git -C "$REPO" rev-parse --short HEAD)"
+    else
+        warn "git push не удался: $(sed -n '1,2p' "$err" | tr '\n' ' ')"
+    fi
+    rm -f "$err"
+}
+
 do_restart() {
     if command -v systemctl >/dev/null && systemctl list-unit-files --no-legend "$SERVICE" 2>/dev/null | grep "$SERVICE" >/dev/null; then
         if sudo -n systemctl restart "$SERVICE" 2>/dev/null; then ok "сервис $SERVICE перезапущен"
@@ -381,6 +394,7 @@ fi
 echo
 if (( ${#CHANGED[@]} == 0 )); then ok "обновлять нечего — библиотеки уже актуальны"; exit 0; fi
 if (( DO_COMMIT )); then do_commit; fi
+if (( DO_PUSH )) && (( ${#CHANGED[@]} )); then do_push; fi
 if (( DO_RESTART )); then do_restart
 else warn "сервер не перезапущен — новые .so загрузятся после: sudo systemctl restart $SERVICE"; fi
 ok "готово: ${CHANGED[*]}"
