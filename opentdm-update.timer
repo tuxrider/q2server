@@ -1,0 +1,11 @@
+[Unit]
+Description=Ежедневная проверка обновлений OpenTDM/q2admin
+
+[Timer]
+OnCalendar=*-*-* 05:17:00
+RandomizedDelaySec=25m
+Persistent=true
+Unit=opentdm-update.service
+
+[Install]
+WantedBy=timers.target

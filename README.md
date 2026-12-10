@@ -14,6 +14,11 @@ cd ~/q2server
 cp opentdm/server.cfg.example opentdm/server.cfg
 $EDITOR opentdm/server.cfg          # CHANGE_ME -> свои пароли, hostname, порт
 
+#    файлы q2admin без них в логе WARNING "could not be found" (тоже вне git):
+touch opentdm/q2a_ban.cfg                                  # q2admin дописывает баны сам
+cp opentdm/q2a_login.cfg.example  opentdm/q2a_login.cfg    # админы: ник пароль уровень
+cp opentdm/q2a_bypass.cfg.example opentdm/q2a_bypass.cfg   # токены обхода античита
+
 # 2. права: git отдаёт .so как 0644, а q2pro без exec-бита не грузит библиотеку
 chmod +x q2proded opentdm.sh update-libs.sh opentdm/*.so
 
@@ -51,6 +56,29 @@ sudo ufw allow 27910/udp
 Требования для сборки q2admin: `git`, `make`, `gcc` (curl/openssl/sqlite/zlib уже лежат
 статическими библиотеками в `deps/x86_64/` самого [q2admin](https://github.com/packetflinger/q2admin)).
 
+## Автообновление по таймеру
+
+Cron на машине не установлен, поэтому `opentdm-update.timer` — на systemd
+(он и так PID 1). Раз в сутки в `05:17 ±25м` (`Persistent=true` догоняет пропуск
+после простоя) запускается `update-libs.sh --yes --commit --push`: если новых
+библиотек нет — не происходит ничего, если есть — ставятся, коммитятся и пушатся.
+Игровой сервер таймер **не** перезапускает, чтобы не выкидывать игроков.
+
+```bash
+sudo cp opentdm-update.service opentdm-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now opentdm-update.timer
+
+systemctl list-timers opentdm-update.timer      # когда следующий запуск
+sudo systemctl start opentdm-update.service     # проверить вручную
+journalctl -u opentdm-update.service -n 40      # что произошло
+sudo systemctl disable --now opentdm-update.timer   # выключить
+```
+
+Чтобы обновлённые библиотеки применялись без ручного рестарта, добавь `--restart`
+в `ExecStart` и выдай право без пароля (sudoers выше) — иначе скрипт просто напишет
+в лог, что сервер пора перезапустить.
+
 ## Структура
 
 | путь | что |
@@ -60,6 +88,10 @@ sudo ufw allow 27910/udp
 | `opentdm/gamex86_64.so` | q2admin (цепляет мод ниже) |
 | `opentdm/gamex86_64-opentdm.so` | OpenTDM |
 | `opentdm/server.cfg` | живой конфиг — **вне git**, `server.cfg.example` — шаблон |
+| `opentdm/q2a_login.cfg`, `q2a_bypass.cfg` | пароли/токены q2admin — **вне git**, есть `.example` |
+| `opentdm/q2a_ban.cfg` | баны, которые q2admin ведёт сам — **вне git** |
+| `opentdm/q2a_log.cfg` | куда писать логи q2admin (шаблон закоммичен) |
+| `opentdm-update.service` / `.timer` | ежедневная проверка обновлений библиотек |
 | `opentdm/q2admin.cfg`, `anticheat.cfg` | настройки q2admin/античита |
 | `opentdm/maps/`, `opentdm/textures/` | карты (`.bsp` + `.filelist`) и текстуры к ним |
 | `opentdm/hashes/` | списки хешей для античита |

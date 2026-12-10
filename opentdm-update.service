@@ -1,0 +1,17 @@
+[Unit]
+Description=Q2 server libs update (opentdm + q2admin)
+Documentation=https://github.com/packetflinger/opentdm https://github.com/packetflinger/q2admin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=proto
+Group=proto
+WorkingDirectory=/home/proto/q2server
+# --commit --push: изменения библиотек попадают в git и на GitHub.
+# Сервис НЕ перезапускает игровой сервер — новые .so подхватятся при следующем
+# рестарте opentdm.service (см. --restart у update-libs.sh + sudoers-исключение).
+ExecStart=/home/proto/q2server/update-libs.sh --yes --commit --push
+Nice=10
+IOSchedulingClass=idle
