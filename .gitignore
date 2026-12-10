@@ -3,3 +3,4 @@ backups/
 opentdm/logs/
 *.log
 .syshistory
+opentdm/server.cfg
