@@ -23,6 +23,8 @@ Q2ADMIN_REF="main"
 LIB_OPENTDM="gamex86_64-opentdm.so"
 LIB_Q2ADMIN="gamex86_64.so"
 SERVICE="${OPENTDM_SERVICE:-opentdm.service}"
+GAME_PORT=""                                 # пусто => из server.cfg, иначе 27910
+RESTART_WAIT="${RESTART_WAIT:-4}"            # сек. сколько ждать ответа rcon
 MIN_SIZE=$((1024 * 1024))
 
 GAME_DIR=""                                  # пусто => авто (opentdm/, затем baseq2/)
@@ -31,7 +33,7 @@ MODE_OPENTDM="release"                       # release | build | file
 MODE_Q2ADMIN="build"                         # build | file
 BACKUP_ROOT="$REPO/backups"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
-CHECK_ONLY=0; DO_COMMIT=0; DO_RESTART=0; DO_STRIP=0; ASSUME_YES=0; KEEP_TMP=0; DO_PUSH=0
+CHECK_ONLY=0; DO_COMMIT=0; DO_RESTART=0; DO_STRIP=0; ASSUME_YES=0; KEEP_TMP=0; DO_PUSH=0; RESTART_FORCE=0
 RESTORE=(); OPENTDM_FILE=""; Q2ADMIN_FILE=""
 
 # GCC >= 14 считает старые constructs q2admin ошибкой компиляции — понижаем в warning.
@@ -64,6 +66,9 @@ usage() {
       --commit            закоммитить результат в git-репозиторий сервера
       --push              git push после коммита (нужен credential helper: gh auth setup-git)
       --restart           systemctl restart opentdm.service (через sudo -n)
+                          только если на сервере нет игроков
+      --restart-force     перезапустить даже с игроками на сервере
+      --port N            порт игрового сервера для проверки (по умолчанию из server.cfg)
       --backup-dir DIR    папка бэкапов (по умолчанию ./backups)
       --restore FILE      установить библиотеку из бэкапа (флаг повторяемый)
   -y, --yes               без подтверждения
@@ -94,6 +99,8 @@ while (($#)); do
         --commit)        DO_COMMIT=1; shift ;;
         --push)          DO_PUSH=1; shift ;;
         --restart)       DO_RESTART=1; shift ;;
+        --restart-force) DO_RESTART=1; RESTART_FORCE=1; shift ;;
+        --port)          GAME_PORT="${2:?}"; shift 2 ;;
         --backup-dir)    BACKUP_ROOT="${2:?}"; shift 2 ;;
         --restore)       RESTORE+=("${2:?}"); shift 2 ;;
         -y|--yes)        ASSUME_YES=1; shift ;;
@@ -275,18 +282,82 @@ do_push() {
     rm -f "$err"
 }
 
+cfg_value() {   # $1 = имя cvar'а (из $GAME_DIR/server.cfg)
+    local f="$GAME_DIR/server.cfg" v=""
+    [[ -f "$f" ]] && v="$(grep -oE "set[[:space:]]+$1[[:space:]]+\"[^\"]*\"" "$f" | sed -n 1p | sed -E 's/.*"(.*)"/\1/' || true)"
+    printf '%s' "$v"
+}
+
+rcon_status() { # сырой ответ на rcon status (без challenge, проверено на r3832)
+    local pw port
+    pw="$(cfg_value rcon_password)"; [[ -n "$pw" ]] || return 1
+    port="${GAME_PORT:-$(cfg_value net_port)}"; port="${port:-27910}"
+    Q2_PW="$pw" Q2_PORT="$port" Q2_T="$RESTART_WAIT" python3 - <<'PY' 2>/dev/null
+import os, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(float(os.environ.get("Q2_T", "4")))
+s.sendto(b"\xff\xff\xff\xffrcon " + os.environ["Q2_PW"].encode("latin-1") + b" status\n",
+         ("127.0.0.1", int(os.environ["Q2_PORT"])))
+try:
+    sys.stdout.write(s.recvfrom(65536)[0].decode("latin-1", "replace"))
+except Exception:
+    pass
+PY
+}
+
+server_state() {  # empty | busy:N | unknown:причина
+    command -v python3 >/dev/null || { printf 'unknown:no-python3'; return; }
+    local out n
+    out="$(rcon_status || true)"
+    [[ -n "$out" ]] || { printf 'unknown:no-answer'; return; }
+    if grep -qi 'bad rcon_password' <<<"$out"; then printf 'unknown:bad-password'; return; fi
+    if grep -qi 'No UDP clients' <<<"$out"; then printf 'empty'; return; fi
+    n="$(grep -cE '^ *[0-9]+ +[0-9]+ +[^ ]' <<<"$out" || true)"
+    if (( n > 0 )); then printf 'busy:%s' "$n"; else printf 'unknown:no-marker'; fi
+}
+
+mark_pending() {
+    mkdir -p "$BACKUP_ROOT"
+    printf '%s\t%s\t%s\n' "$(date -Is)" "$1" "${CHANGED[*]:-нет изменений}" >"$PENDING"
+}
+
 do_restart() {
-    if command -v systemctl >/dev/null && systemctl list-unit-files --no-legend "$SERVICE" 2>/dev/null | grep "$SERVICE" >/dev/null; then
-        if sudo -n systemctl restart "$SERVICE" 2>/dev/null; then ok "сервис $SERVICE перезапущен"
-        else warn "недостаточно прав (sudo -n): выполните sudo systemctl restart $SERVICE"; fi
+    local st bin
+    bin="$(command -v systemctl || echo /usr/bin/systemctl)"
+    if (( RESTART_FORCE )); then
+        st="force"
     else
-        warn "юнит $SERVICE не виден в systemd — перезапустите сервер вручную"
+        st="$(server_state)"
+        info "состояние сервера: $st"
+    fi
+    case "$st" in
+        busy:*)
+            warn "на сервере ${st#busy:} клиент(ов) — рестарт отложен, применится когда сервер опустеет"
+            mark_pending "$st"; return ;;
+        unknown:*)
+            warn "состояние сервера неизвестно (${st#unknown:}) — от безопасности не перезапускаю"
+            mark_pending "$st"; return ;;
+    esac
+    if ! "$bin" list-unit-files --no-legend "$SERVICE" 2>/dev/null | grep "$SERVICE" >/dev/null; then
+        warn "юнит $SERVICE не зарегистрирован — установи его, затем повторю"
+        mark_pending "no-unit"; return
+    fi
+    if sudo -n "$bin" restart "$SERVICE" 2>/dev/null; then
+        rm -f "$PENDING"
+        sleep 3
+        if "$bin" is-active --quiet "$SERVICE"; then ok "сервис $SERVICE перезапущен — новые .so загружены"
+        else warn "$SERVICE после рестарта НЕ активно: journalctl -u $SERVICE -n 50"; fi
+    else
+        warn "нужны права: sudo $bin restart $SERVICE"
+        warn "авто-применение включится после sudoers-исключения (см. README)"
+        mark_pending "no-perms"
     fi
 }
 
 # ------------- main -------------
 declare -a CHANGED=()
 STAMP="$(date +%Y%m%d-%H%M%S)"
+PENDING="$BACKUP_ROOT/.restart-pending"     # сюда пишется отложенный рестарт
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/update-libs.XXXXXX")"
 trap 'if (( KEEP_TMP )); then info "временная папка: $WORK"; else rm -rf "$WORK"; fi' EXIT
 trap 'echo; die "прервано"' INT
@@ -392,10 +463,16 @@ if (( WANT_Q2ADMIN )); then
 fi
 
 echo
-if (( ${#CHANGED[@]} == 0 )); then ok "обновлять нечего — библиотеки уже актуальны"; exit 0; fi
+if (( ${#CHANGED[@]} == 0 )) && [[ ! -f "$PENDING" ]]; then
+    ok "обновлять нечего — библиотеки уже актуальны"
+    exit 0
+fi
 if (( DO_COMMIT )); then do_commit; fi
 if (( DO_PUSH )) && (( ${#CHANGED[@]} )); then do_push; fi
+
+if (( ${#CHANGED[@]} == 0 )); then
+    info "новых библиотек нет, но есть отложенный рестарт: $(cut -f1,2 "$PENDING" | tr '\t' ' ')"
+fi
 if (( DO_RESTART )); then do_restart
 else warn "сервер не перезапущен — новые .so загрузятся после: sudo systemctl restart $SERVICE"; fi
-ok "готово: ${CHANGED[*]}"
-ok "бэкапы и откат: $BACKUP_ROOT/$STAMP"
+(( ${#CHANGED[@]} )) && { ok "готово: ${CHANGED[*]}"; ok "бэкапы и откат: $BACKUP_ROOT/$STAMP"; }

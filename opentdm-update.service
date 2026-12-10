@@ -10,8 +10,10 @@ User=proto
 Group=proto
 WorkingDirectory=/home/proto/q2server
 # --commit --push: изменения библиотек попадают в git и на GitHub.
-# Сервис НЕ перезапускает игровой сервер — новые .so подхватятся при следующем
-# рестарте opentdm.service (см. --restart у update-libs.sh + sudoers-исключение).
-ExecStart=/home/proto/q2server/update-libs.sh --yes --commit --push
+# --restart: сервер перезапускается сам, но только когда на нём нет игроков
+# (rcon status -> "No UDP clients."). Если в момент обновления кто-то играет,
+# рестарт откладывается в backups/.restart-pending и применяется на следующем
+# запуске таймера. Требует sudoers-исключения для systemctl restart opentdm.service.
+ExecStart=/home/proto/q2server/update-libs.sh --yes --commit --push --restart
 Nice=10
 IOSchedulingClass=idle

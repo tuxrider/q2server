@@ -43,15 +43,36 @@ sudo ufw allow 27910/udp
 делает бэкап в `backups/<timestamp>/` с `manifest.txt` и умеет откатываться.
 
 ```bash
-./update-libs.sh --check        # что изменится
-./update-libs.sh                # обновить обе библиотеки
-./update-libs.sh -t q2admin     # только q2admin
-./update-libs.sh --commit --restart
+./update-libs.sh --check                 # что изменится
+./update-libs.sh                          # обновить, спросить подтверждение
+./update-libs.sh -t q2admin               # только q2admin
+./update-libs.sh --yes --commit --push --restart   # полностью автоматически
+./update-libs.sh --restart-force          # перезапустить, не глядя на игроков
 ./update-libs.sh --restore backups/<timestamp>/gamex86_64.so.r987~a24e67b
 ```
 
-Для `--restart` нужен `sudo -n`:
-`echo 'proto ALL=(root) NOPASSWD: /bin/systemctl restart opentdm.service' | sudo tee /etc/sudoers.d/opentdm-update`
+## Как работает авто-применение (`--restart`)
+
+Перед рестартом скрипт отправляет на игровой порт `rcon <пароль> status` (пароль
+читается из `opentdm/server.cfg`, в git он не лежит) и смотрит на вывод q2pro:
+
+| ответ | действие |
+|---|---|
+| `No UDP clients.` | сервер пуст -> `systemctl restart opentdm.service` |
+| есть строки клиентов | рестарт **откладывается** в `backups/.restart-pending` |
+| нет ответа / `Bad rcon_password` / непонятно | **не перезапускаю** (консервативно), тоже pending |
+
+Отложенный рестарт скрипт пробует на каждом следующем запуске, пока сервер не
+опустеет. Если нужно применить немедленно и с игроками — `--restart-force`.
+
+Рестарт идёт через `sudo -n`, поэтому нужно узкое sudoers-исключение (путь именно
+`/usr/bin/systemctl`: sudo сверяет разрешённый путь, а не `/bin/systemctl`):
+
+```bash
+sudo sh -c 'echo "proto ALL=(root) NOPASSWD: /usr/bin/systemctl restart opentdm.service" > /etc/sudoers.d/opentdm-restart'
+sudo chmod 0440 /etc/sudoers.d/opentdm-restart
+sudo -n /usr/bin/systemctl restart opentdm.service   # проверка: должно пройти без пароля
+```
 
 Требования для сборки q2admin: `git`, `make`, `gcc` (curl/openssl/sqlite/zlib уже лежат
 статическими библиотеками в `deps/x86_64/` самого [q2admin](https://github.com/packetflinger/q2admin)).
@@ -60,9 +81,9 @@ sudo ufw allow 27910/udp
 
 Cron на машине не установлен, поэтому `opentdm-update.timer` — на systemd
 (он и так PID 1). Раз в сутки в `05:17 ±25м` (`Persistent=true` догоняет пропуск
-после простоя) запускается `update-libs.sh --yes --commit --push`: если новых
-библиотек нет — не происходит ничего, если есть — ставятся, коммитятся и пушатся.
-Игровой сервер таймер **не** перезапускает, чтобы не выкидывать игроков.
+после простоя) запускается `update-libs.sh --yes --commit --push --restart`: если
+новых библиотек нет — не происходит ничего, если есть — ставятся, коммитятся,
+пушатся и применяются при пустом сервере (см. раздел выше).
 
 ```bash
 sudo cp opentdm-update.service opentdm-update.timer /etc/systemd/system/
