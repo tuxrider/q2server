@@ -1,0 +1,5 @@
+# артефакты рантайма и обслуживания — не должны попадать в git
+backups/
+opentdm/logs/
+*.log
+.syshistory

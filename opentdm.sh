@@ -4,5 +4,3 @@ cd "$(dirname -- "$(readlink -f -- "$0")")"
     +set homedir . \
     +set game opentdm \
     +exec server.cfg \
-    +set net_port "27910" \
-    +set logfile_name "27910.log"
