@@ -17,9 +17,9 @@ REPO="$PWD"
 
 # ------------- настройки -------------
 OPENTDM_REPO="https://github.com/packetflinger/opentdm.git"
-OPENTDM_REF="master"
+OPENTDM_REF="auto"                           # auto => HEAD-ветка (была master, стала main)
 Q2ADMIN_REPO="https://github.com/packetflinger/q2admin.git"
-Q2ADMIN_REF="main"
+Q2ADMIN_REF="auto"
 LIB_OPENTDM="gamex86_64-opentdm.so"
 LIB_Q2ADMIN="gamex86_64.so"
 SERVICE="${OPENTDM_SERVICE:-opentdm.service}"
@@ -33,7 +33,7 @@ MODE_OPENTDM="release"                       # release | build | file
 MODE_Q2ADMIN="build"                         # build | file
 BACKUP_ROOT="$REPO/backups"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
-CHECK_ONLY=0; DO_COMMIT=0; DO_RESTART=0; DO_STRIP=0; ASSUME_YES=0; KEEP_TMP=0; DO_PUSH=0; RESTART_FORCE=0
+CHECK_ONLY=0; DO_COMMIT=0; DO_RESTART=0; DO_STRIP=0; ASSUME_YES=0; KEEP_TMP=0; DO_PUSH=0; RESTART_FORCE=0; DO_HEAL=0; DO_HEAL_DRY=0
 RESTORE=(); OPENTDM_FILE=""; Q2ADMIN_FILE=""
 
 # GCC >= 14 считает старые constructs q2admin ошибкой компиляции — понижаем в warning.
@@ -69,6 +69,9 @@ usage() {
                           только если на сервере нет игроков
       --restart-force     перезапустить даже с игроками на сервере
       --port N            порт игрового сервера для проверки (по умолчанию из server.cfg)
+      --heal-http         чинить «Could not resolve OpenTDM web API server»:
+                          если API не разрезолвлен и сервер пуст -> rcon map_restart
+      --heal-dry         то же, но без отправки map_restart (только диагностика)
       --backup-dir DIR    папка бэкапов (по умолчанию ./backups)
       --restore FILE      установить библиотеку из бэкапа (флаг повторяемый)
   -y, --yes               без подтверждения
@@ -101,6 +104,8 @@ while (($#)); do
         --restart)       DO_RESTART=1; shift ;;
         --restart-force) DO_RESTART=1; RESTART_FORCE=1; shift ;;
         --port)          GAME_PORT="${2:?}"; shift 2 ;;
+        --heal-http)     DO_HEAL=1; shift ;;
+        --heal-dry)      DO_HEAL=1; DO_HEAL_DRY=1; shift ;;
         --backup-dir)    BACKUP_ROOT="${2:?}"; shift 2 ;;
         --restore)       RESTORE+=("${2:?}"); shift 2 ;;
         -y|--yes)        ASSUME_YES=1; shift ;;
@@ -131,6 +136,9 @@ lib_version() {                    # версия артефакта: снача
 remote_head() {                    # короткий hash HEAD ветки/тега
     git ls-remote "$1" "$2" 2>/dev/null | awk 'NR==1 {print substr($1,1,7)}'
 }
+
+# короткая ревизия из "r457~91f835f" или "r457.91f835f" (апстрим менял разделитель)
+ver_tail() { local v="${1:-}"; printf '%s' "${v##*[~.]}"; }
 
 verify_lib() {                     # это действительно игровой модуль x86-64?
     local f="$1" ft sz
@@ -182,10 +190,37 @@ build_lib() {     # $1 = каталог исходников; печатает �
     info "сборка (-j$JOBS) — это занимает ~1 мин…"
     ( cd "$src" && make -j"$JOBS" CC="cc $GCC_RELAX" all ) >"$src/build.log" 2>&1 \
         || { tail -n 25 "$src/build.log"; die "сборка завершилась ошибкой, лог: $src/build.log"; }
-    out="$(find "$src" -maxdepth 1 -name '*.so' | sort | tail -1)"
-    [[ -n "$out" ]] || die "сборка прошла, но .so не найден (лог: $src/build.log)"
+    # с 2026 года оба апстрима кладут результат в build-<cpu>/ (BUILDDIR в Makefile);
+    # раньше библиотека лежала в корне, поэтому поиск только в "." ломался молча.
+    local bd; bd="$(uname -m | sed -e s/i.86/i386/ -e s/amd64/x86_64/)"
+    out="$(find "$src" -name '*.so' -not -path "$src/deps/*" -printf '%T@ %p\n' 2>/dev/null \
+          | sort -rn | cut -d' ' -f2- | first)"
+    [[ -n "$out" ]] || die "сборка прошла, но .so не найден в $src (и в $src/build-$bd) — лог: $src/build.log"
     if (( DO_STRIP )); then strip --strip-debug "$out" 2>/dev/null || warn "strip не применим к $out"; fi
     printf '%s\n' "$out"
+}
+
+default_branch() {   # HEAD-ветка репозитория (opentdm переименовал master -> main)
+    git ls-remote --symref "$1" HEAD 2>/dev/null | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2; exit}'
+}
+
+resolve_ref() {      # $1 = repo, $2 = ref; "auto" -> HEAD-ветка
+    if [[ "$2" == auto || -z "$2" ]]; then default_branch "$1"; else printf '%s' "$2"; fi
+}
+
+release_asset_url() { # $1 = owner/repo, $2 = тег или "" -> URL x86_64 tar.gz из Releases API
+    local json
+    json="$(curl -fsSL --connect-timeout 15 "https://api.github.com/repos/$1/releases?per_page=20" 2>/dev/null || true)"
+    [[ -n "$json" ]] || return 1
+    awk -v want="$2" '
+        /"tag_name"/ {
+            cur = $2; gsub(/[",]/, "", cur); next
+        }
+        /"browser_download_url"/ {
+            if (cur != "" && (want == "" || cur == want) && $0 ~ /x86_64/ && $0 ~ /tar\.gz/) {
+                u = $2; gsub(/[",]/, "", u); print u; exit
+            }
+        }' <<<"$json"
 }
 
 newest_release_tag() {   # численно самый свежий тег rNNN
@@ -193,16 +228,19 @@ newest_release_tag() {   # численно самый свежий тег rNNN
         | grep -E '^r[0-9]+$' | sort -V | tail -1
 }
 
-fetch_opentdm_release() {   # $1 = тег; печатает путь к .so из релизного архива
+fetch_opentdm_release() {   # $1 = тег ("" = последний опубликованный релиз)
     local tag="$1" tmp url so
     tmp="$WORK/opentdm-release"; mkdir -p "$tmp"
     local -a urls=()
-    [[ -n "$tag" ]] && urls+=("https://github.com/packetflinger/opentdm/releases/download/$tag/opentdm-$tag-linux-x86_64.tar.gz")
-    local api_url
-    api_url="$(curl -fsSL --connect-timeout 15 \
-        "https://api.github.com/repos/packetflinger/opentdm/releases?per_page=10" 2>/dev/null \
-        | grep -oE 'https://github.com/[^"]*linux-x86_64\.tar\.gz' | first || true)"
-    [[ -n "$api_url" ]] && urls+=("$api_url")
+    # Имена артефактов менялись: r388 был opentdm-r388-linux-x86_64.tar.gz,
+    # r457 — opentdm-r457.91f835f-x86_64.tar.gz, поэтому источник истины — API.
+    url="$(release_asset_url packetflinger/opentdm "$tag" || true)"
+    [[ -n "$url" ]] && urls+=("$url")
+    if [[ -n "$tag" ]]; then
+        urls+=("https://github.com/packetflinger/opentdm/releases/download/$tag/opentdm-$tag-linux-x86_64.tar.gz")
+        urls+=("https://github.com/packetflinger/opentdm/releases/download/$tag/opentdm-$tag-x86_64.tar.gz")
+    fi
+    (( ${#urls[@]} )) || { warn "не нашёл URL релиза (лимит API? тег: ${tag:-любой})"; return 1; }
     for url in "${urls[@]}"; do
         info "скачивание OpenTDM: $url"
         if curl -fsL --retry 3 --connect-timeout 15 -o "$tmp/opentdm.tar.gz" "$url"; then
@@ -242,6 +280,15 @@ install_lib() {   # $1 = новый .so, $2 = имя цели; возвраща�
     printf '%s\t%s -> %s\t%s\t%s\n' "$name" "${old:-none}" "$new" "$(date -Is)" "$(basename "$src")" \
         >>"$BACKUP_ROOT/$STAMP/manifest.txt"
     ok "установлено: $dst"
+    # апстрим кладёт в архив свои server.cfg/smartmap.cfg — сохраняю рядом с бэкапом,
+    # чтобы было с чем сравнить свой конфиг после крупного обновления мода
+    if [[ "$name" == "$LIB_OPENTDM" && -n "${RELEASE_CFG_DIR:-}" && -d "$RELEASE_CFG_DIR" ]]; then
+        if compgen -G "$RELEASE_CFG_DIR/*.cfg" >/dev/null; then
+            mkdir -p "$BACKUP_ROOT/$STAMP/release-config"
+            cp -a "$RELEASE_CFG_DIR"/*.cfg "$BACKUP_ROOT/$STAMP/release-config/"
+            info "конфиги из релиза: $(ls "$BACKUP_ROOT/$STAMP/release-config" | tr '\n' ' ') (сравни со своим: diff -u $GAME_DIR/server.cfg $BACKUP_ROOT/$STAMP/release-config/server.cfg)"
+        fi
+    fi
     CHANGED+=("$name ${old:-none}->$new")
 }
 
@@ -288,15 +335,16 @@ cfg_value() {   # $1 = имя cvar'а (из $GAME_DIR/server.cfg)
     printf '%s' "$v"
 }
 
-rcon_status() { # сырой ответ на rcon status (без challenge, проверено на r3832)
+rcon_cmd() {    # $1 = команда rcon; печатает ответ (q2proded r3832 не требует challenge)
     local pw port
     pw="$(cfg_value rcon_password)"; [[ -n "$pw" ]] || return 1
     port="${GAME_PORT:-$(cfg_value net_port)}"; port="${port:-27910}"
-    Q2_PW="$pw" Q2_PORT="$port" Q2_T="$RESTART_WAIT" python3 - <<'PY' 2>/dev/null
+    Q2_PW="$pw" Q2_PORT="$port" Q2_T="$RESTART_WAIT" Q2_CMD="$1" python3 - <<'PY' 2>/dev/null
 import os, socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(float(os.environ.get("Q2_T", "4")))
-s.sendto(b"\xff\xff\xff\xffrcon " + os.environ["Q2_PW"].encode("latin-1") + b" status\n",
+s.sendto(b"\xff\xff\xff\xffrcon " + os.environ["Q2_PW"].encode("latin-1") + b" "
+         + os.environ["Q2_CMD"].encode("latin-1") + b"\n",
          ("127.0.0.1", int(os.environ["Q2_PORT"])))
 try:
     sys.stdout.write(s.recvfrom(65536)[0].decode("latin-1", "replace"))
@@ -304,6 +352,8 @@ except Exception:
     pass
 PY
 }
+
+rcon_status() { rcon_cmd "status"; }
 
 server_state() {  # empty | busy:N | unknown:причина
     command -v python3 >/dev/null || { printf 'unknown:no-python3'; return; }
@@ -314,6 +364,72 @@ server_state() {  # empty | busy:N | unknown:причина
     if grep -qi 'No UDP clients' <<<"$out"; then printf 'empty'; return; fi
     n="$(grep -cE '^ *[0-9]+ +[0-9]+ +[^ ]' <<<"$out" || true)"
     if (( n > 0 )); then printf 'busy:%s' "$n"; else printf 'unknown:no-marker'; fi
+}
+
+server_mine() {   # порт слушает процесс именно нашего юнита (иначе rcon-команды не шлём)
+    local main owner pp port
+    port="${GAME_PORT:-$(cfg_value net_port)}"; port="${port:-27910}"
+    command -v ss >/dev/null || return 1
+    main="$(systemctl show "$SERVICE" -p MainPID --value 2>/dev/null)"
+    owner="$(ss -lunp 2>/dev/null | grep -a ":$port " | grep -oE 'pid=[0-9]+' | first | cut -d= -f2)"
+    [[ -n "$main" && "$main" != 0 && -n "$owner" ]] || return 1
+    [[ "$owner" == "$main" ]] && return 0
+    pp="$(ps -o ppid= -p "$owner" 2>/dev/null | tr -d ' ')"   # q2proded рождается из opentdm.sh
+    [[ "$pp" == "$main" ]]
+}
+
+console_log() {   # самый свежий лог консоли сервера
+    ls -t "$GAME_DIR"/logs/*.log 2>/dev/null | sed -n 1p
+}
+
+http_state() {    # ok | broken | unknown:причина — как прошёл резолв OpenTDM API
+    local last="" f
+    f="$(console_log)"
+    [[ -n "$f" ]] && last="$(grep -a "Resolving API server" "$f" | tail -1 || true)"
+    if [[ -z "$last" ]]; then
+        last="$(journalctl -u "$SERVICE" --no-pager 2>/dev/null | grep -a "Resolving API server" | tail -1 || true)"
+    fi
+    [[ -n "$last" ]] || { printf 'unknown:no-records'; return; }
+    if grep -q "Could not resolve" <<<"$last"; then printf 'broken'; return; fi
+    if grep -qE -- '-> *[0-9]{1,3}(\.[0-9]{1,3}){3}' <<<"$last"; then printf 'ok'; return; fi
+    printf 'unknown:format'
+}
+
+heal_http() {
+    local st f2 line=""
+    st="$(http_state)"
+    case "$st" in
+        ok)       ok "OpenTDM API: резолв в порядке"; return ;;
+        unknown:*) warn "OpenTDM API: состояние неизвестно (${st#unknown:}) — ничего не делаю"; return ;;
+    esac
+
+    warn "OpenTDM API не разрезолвлен — у мода выключены HTTP-функции (конфиги игроков, статистика)"
+    st="$(server_state)"
+    case "$st" in
+        empty)  ;;
+        busy:*) warn "на сервере ${st#busy:} клиент(ов) — map_restart отложен"; return ;;
+        *)      warn "состояние сервера неизвестно (${st#unknown:}) — map_restart не шлю"; return ;;
+    esac
+
+    if (( DO_HEAL_DRY )); then
+        info "--heal-dry: rcon map_restart не слал"
+        return
+    fi
+    if ! server_mine; then
+        warn "порт сервера слушает не процесс юнита $SERVICE — map_restart не шлю (защита от чужого сервера)"
+        return
+    fi
+
+    rcon_cmd "map_restart" >/dev/null 2>&1 || { warn "rcon map_restart не прошёл (проверь rcon_password/порт)"; return; }
+    sleep 8
+    st="$(http_state)"
+    f2="$(console_log)"
+    [[ -n "$f2" ]] && line="$(grep -a 'Resolving API server' "$f2" | tail -1 || true)"
+    if [[ "$st" == "ok" ]]; then
+        ok "OpenTDM API восстановлен: ${line##*] }"
+    else
+        warn "после map_restart всё ещё $st — дело в DNS, см. README (resolvectl/netplan)"
+    fi
 }
 
 mark_pending() {
@@ -356,10 +472,12 @@ do_restart() {
 
 # ------------- main -------------
 declare -a CHANGED=()
+RELEASE_CFG_DIR=""
 STAMP="$(date +%Y%m%d-%H%M%S)"
 PENDING="$BACKUP_ROOT/.restart-pending"     # сюда пишется отложенный рестарт
+LAST_RUN="$BACKUP_ROOT/.last-run"           # журнал запусков: таймер молча падал 4 суток подряд
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/update-libs.XXXXXX")"
-trap 'if (( KEEP_TMP )); then info "временная папка: $WORK"; else rm -rf "$WORK"; fi' EXIT
+trap 'rc=$?; mkdir -p "$BACKUP_ROOT" 2>/dev/null; printf "%s\texit=%d\tизменений=%d\n" "$(date -Is)" "$rc" "${#CHANGED[@]}" >>"$LAST_RUN"; tail -n 500 "$LAST_RUN" >"$LAST_RUN.tmp" 2>/dev/null && mv "$LAST_RUN.tmp" "$LAST_RUN"; if (( KEEP_TMP )); then info "временная папка: $WORK"; else rm -rf "$WORK"; fi' EXIT
 trap 'echo; die "прервано"' INT
 
 detect_game_dir
@@ -394,15 +512,17 @@ if (( WANT_OPENTDM )); then
             OPENTDM_NEW="$OPENTDM_FILE"
             ;;
         build)
-            clone_repo "$OPENTDM_REPO" "$OPENTDM_REF" "$WORK/opentdm-src"
+            OT_REF="$(resolve_ref "$OPENTDM_REPO" "$OPENTDM_REF")"
+            clone_repo "$OPENTDM_REPO" "$OT_REF" "$WORK/opentdm-src"
             OPENTDM_NEW="$(build_lib "$WORK/opentdm-src")"
             ;;
         release)
-            tag="$OPENTDM_REF"
-            [[ "$tag" == master || "$tag" == main ]] && tag="$(newest_release_tag "$OPENTDM_REPO")"
+            tag=""
+            [[ "$OPENTDM_REF" != auto ]] && tag="$OPENTDM_REF"
             if ! OPENTDM_NEW="$(fetch_opentdm_release "$tag")"; then
                 warn "релиз недоступен — собираю OpenTDM из git"
-                clone_repo "$OPENTDM_REPO" "$OPENTDM_REF" "$WORK/opentdm-src"
+                OT_REF="$(resolve_ref "$OPENTDM_REPO" "$OPENTDM_REF")"
+                clone_repo "$OPENTDM_REPO" "$OT_REF" "$WORK/opentdm-src"
                 OPENTDM_NEW="$(build_lib "$WORK/opentdm-src")"
             fi
             ;;
@@ -417,8 +537,9 @@ if (( WANT_Q2ADMIN )); then
             Q2ADMIN_NEW="$Q2ADMIN_FILE"
             ;;
         build)
-            Q2ADMIN_HEAD="$(remote_head "$Q2ADMIN_REPO" "$Q2ADMIN_REF")"
-            [[ -n "${Q2ADMIN_HEAD:-}" ]] || die "ref не найден: $Q2ADMIN_REPO $Q2ADMIN_REF"
+            QA_REF="$(resolve_ref "$Q2ADMIN_REPO" "$Q2ADMIN_REF")"
+            Q2ADMIN_HEAD="$(remote_head "$Q2ADMIN_REPO" "$QA_REF")"
+            [[ -n "${Q2ADMIN_HEAD:-}" ]] || die "ref не найден: $Q2ADMIN_REPO $QA_REF"
             ;;
     esac
 fi
@@ -433,15 +554,23 @@ if (( WANT_Q2ADMIN )); then
     cur="$(lib_version "$GAME_DIR/$LIB_Q2ADMIN")"
     if [[ "$MODE_Q2ADMIN" == file ]]; then
         printf '  %-26s %s -> %s  [файл]\n' "$LIB_Q2ADMIN" "$cur" "$(lib_version "$Q2ADMIN_FILE")"
-    elif [[ "$cur" == *"~$Q2ADMIN_HEAD"* ]]; then
+    elif [[ "$(ver_tail "$cur")" == "$Q2ADMIN_HEAD" ]]; then
         printf '  %-26s %s -> уже актуальна\n' "$LIB_Q2ADMIN" "$cur"
     else
-        printf '  %-26s %s -> сборка %s @ %s\n' "$LIB_Q2ADMIN" "$cur" "$Q2ADMIN_REF" "$Q2ADMIN_HEAD"
+        printf '  %-26s %s -> сборка %s @ %s\n' "$LIB_Q2ADMIN" "$cur" "$QA_REF" "$Q2ADMIN_HEAD"
     fi
 fi
 echo
 
-if (( CHECK_ONLY )); then info "режим --check: ничего не менялось"; exit 0; fi
+if (( DO_HEAL )); then
+    printf '  %-26s %s\n' "OpenTDM API (HTTP)" "$(http_state)" >&2
+fi
+
+if (( CHECK_ONLY )); then
+    info "режим --check: ничего не менялось"
+    [[ -f "$LAST_RUN" ]] && info "последние запуски: $(tail -3 "$LAST_RUN" | tr '\n' ' | ')"
+    exit 0
+fi
 
 if (( ! ASSUME_YES )) && [[ -t 0 ]]; then
     read -r -p "Применить? [y/N] " ans </dev/tty || ans=""
@@ -449,21 +578,26 @@ if (( ! ASSUME_YES )) && [[ -t 0 ]]; then
 fi
 
 # --- 3. применить ---
-if (( WANT_OPENTDM )); then install_lib "$OPENTDM_NEW" "$LIB_OPENTDM" || true; fi
+if (( WANT_OPENTDM )); then
+    RELEASE_CFG_DIR="$(dirname "$OPENTDM_NEW")"   # рядом лежат server.cfg/smartmap.cfg из архива
+    install_lib "$OPENTDM_NEW" "$LIB_OPENTDM" || true
+fi
 
 if (( WANT_Q2ADMIN )); then
     if [[ "$MODE_Q2ADMIN" == file ]]; then
         install_lib "$Q2ADMIN_FILE" "$LIB_Q2ADMIN" || true
-    elif [[ "$cur" == *"~$Q2ADMIN_HEAD"* ]]; then
+    elif [[ "$(ver_tail "$cur")" == "$Q2ADMIN_HEAD" ]]; then
         ok "$LIB_Q2ADMIN: уже $cur, пересборка не нужна"
     else
-        clone_repo "$Q2ADMIN_REPO" "$Q2ADMIN_REF" "$WORK/q2admin-src"
-        install_lib "$(build_lib "$WORK/q2admin-src")" "$LIB_Q2ADMIN" || true
+        clone_repo "$Q2ADMIN_REPO" "$QA_REF" "$WORK/q2admin-src"
+        qa_art="$(build_lib "$WORK/q2admin-src")"
+        [[ -f "$qa_art" ]] || die "q2admin: артефакт не получен, лог: $WORK/q2admin-src/build.log (--keep-tmp)"
+        install_lib "$qa_art" "$LIB_Q2ADMIN" || true
     fi
 fi
 
 echo
-if (( ${#CHANGED[@]} == 0 )) && [[ ! -f "$PENDING" ]]; then
+if (( ${#CHANGED[@]} == 0 )) && [[ ! -f "$PENDING" ]] && (( ! DO_HEAL )); then
     ok "обновлять нечего — библиотеки уже актуальны"
     exit 0
 fi
@@ -474,5 +608,6 @@ if (( ${#CHANGED[@]} == 0 )); then
     info "новых библиотек нет, но есть отложенный рестарт: $(cut -f1,2 "$PENDING" | tr '\t' ' ')"
 fi
 if (( DO_RESTART )); then do_restart
-else warn "сервер не перезапущен — новые .so загрузятся после: sudo systemctl restart $SERVICE"; fi
+elif (( ${#CHANGED[@]} )); then warn "сервер не перезапущен — новые .so загрузятся после: sudo systemctl restart $SERVICE"; fi
+if (( DO_HEAL )); then heal_http; fi
 (( ${#CHANGED[@]} )) && { ok "готово: ${CHANGED[*]}"; ok "бэкапы и откат: $BACKUP_ROOT/$STAMP"; }

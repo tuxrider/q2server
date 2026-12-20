@@ -14,6 +14,9 @@ WorkingDirectory=/home/proto/q2server
 # (rcon status -> "No UDP clients."). Если в момент обновления кто-то играет,
 # рестарт откладывается в backups/.restart-pending и применяется на следующем
 # запуске таймера. Требует sudoers-исключения для systemctl restart opentdm.service.
-ExecStart=/home/proto/q2server/update-libs.sh --yes --commit --push --restart
+# --heal-http: если в логе висит "Could not resolve OpenTDM web API server"
+# (мод повторяет резолв только на инициализации уровня), на пустом сервере
+# отправляется rcon map_restart - HTTP-функции возвращаются без рестарта процесса.
+ExecStart=/home/proto/q2server/update-libs.sh --yes --commit --push --restart --heal-http
 Nice=10
 IOSchedulingClass=idle

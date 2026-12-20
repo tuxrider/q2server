@@ -14,3 +14,8 @@ opentdm/server.cfg
 opentdm/q2a_ban.cfg
 opentdm/q2a_login.cfg
 opentdm/q2a_bypass.cfg
+
+# рантайм-продукты сервера
+opentdm/demos/
+opentdm/vpncache.dat
+opentdm/q2a_whois.dat

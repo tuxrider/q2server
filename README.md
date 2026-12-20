@@ -100,6 +100,48 @@ sudo systemctl disable --now opentdm-update.timer   # выключить
 в `ExecStart` и выдай право без пароля (sudoers выше) — иначе скрипт просто напишет
 в лог, что сервер пора перезапустить.
 
+## DNS и OpenTDM API (`Could not resolve ... HTTP functions unavailable`)
+
+Симптом: в логе `WARNING: Could not resolve OpenTDM web API server 'opentdm.org'.
+HTTP functions unavailable.` — у мода отключаются конфиги игроков и статистика.
+
+Это не баг резолвера q2pro: `g_tdm_curl.c` зовёт легасишный `gethostbyname()` и
+кэширует IP, а повторная попытка происходит **только внутри `TDM_ResetGameState()`**
+(инициализация уровня, конец интермиссии, смена карты). На пустом сервере эти события
+не происходят, поэтому одна неудача при старте висит до ближайшей смены карты или
+рестарта — на практике часы.
+
+Причина неудачи обычно одна: из двух DNS-серверов стабильно работает только
+провайдерский. Замеры на этой машине: `91.232.132.10` 25/25 по ~0.6 мс, `1.1.1.1` и
+`9.9.9.9` отвечают с первого пакета, а `8.8.8.8` UDP терял ответы (0/25 при таймауте
+2 с, во втором прогоне — только со второй попытки). Серверов выдаёт netplan-файл
+`/etc/netplan/99-vmmanager.yaml`.
+
+```bash
+# рабочий резерв сразу
+sudo resolvectl dns ens3 91.232.132.10 1.1.1.1 9.9.9.9
+resolvectl flush-caches && getent hosts opentdm.org
+
+# и персистентно (netplan мержит файлы лексикографически, zz- имя идёт после 99-)
+sudo tee /etc/netplan/zz-dns.yaml >/dev/null <<'EOF'
+network:
+  version: 2
+  ethernets:
+    ens3:
+      nameservers:
+        addresses: [91.232.132.10, 1.1.1.1, 9.9.9.9]
+EOF
+sudo netplan try
+
+# крайний случай: вообще обойти DNS (мод строит URL по IP, а Host: берёт из
+# g_http_domain, поэтому подмена имени безопасна; не забыть обновить при смене IP)
+echo "169.197.131.132 opentdm.org q2admin.org" | sudo tee -a /etc/hosts
+```
+
+Быстро оживить API без рестарта процесса: `rcon <пароль> map_restart`.
+Ночной таймер делает это сам за счёт `--heal-http` (см. выше), но только если
+сервер пуст и порт слушает процесс нашего юнита.
+
 ## Структура
 
 | путь | что |
@@ -112,7 +154,10 @@ sudo systemctl disable --now opentdm-update.timer   # выключить
 | `opentdm/q2a_login.cfg`, `q2a_bypass.cfg` | пароли/токены q2admin — **вне git**, есть `.example` |
 | `opentdm/q2a_ban.cfg` | баны, которые q2admin ведёт сам — **вне git** |
 | `opentdm/q2a_log.cfg` | куда писать логи q2admin (шаблон закоммичен) |
-| `opentdm-update.service` / `.timer` | ежедневная проверка обновлений библиотек |
+| `opentdm-update.service` / `.timer` | ежедневное обновление + авто-применение |
+| `backups/.restart-pending` | отложенный рестарт (сервер был занят) |
+| `backups/.last-run` | статус каждого запуска: `exit=`, число изменений |
+| `backups/<ts>/release-config/` | `server.cfg`/`smartmap.cfg` из архива релиза, для диффа |
 | `opentdm/q2admin.cfg`, `anticheat.cfg` | настройки q2admin/античита |
 | `opentdm/maps/`, `opentdm/textures/` | карты (`.bsp` + `.filelist`) и текстуры к ним |
 | `opentdm/hashes/` | списки хешей для античита |
